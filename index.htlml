@@ -1,0 +1,438 @@
+<?php
+/* =====================================================================
+   XMAS FRIEND – secret gift exchange (PHP, data saved in a text file)
+   =====================================================================
+   HOW TO USE
+   1. Change the 3 settings below (number of people, organizer PIN,
+      data file name).
+   2. Upload this file (index.php) to any web hosting that runs PHP
+      (e.g. Hostinger, GoDaddy, 000webhost, InfinityFree), in a folder
+      the website can write to.
+   3. Share the link. People register with name, mobile number and a
+      4-digit passkey. Each mobile number can register only once.
+   4. When the last person registers, Xmas friends are drawn automatically.
+      Each person enters their mobile number + passkey to see their friend.
+   5. Organizer page: open the link with ?organizer at the end
+      (e.g. https://yoursite.com/xmas/?organizer) and enter the PIN to see
+      everyone, draw early, cancel the draw or remove someone.
+
+   THE DATA FILE
+   Everything (names, mobile numbers, passkeys, who got whom) is saved in
+   the text file named below, in the same folder. It is created
+   automatically. You can open it in Notepad. If you edit it by hand,
+   keep the format (quotes, commas, brackets) exactly as it is.
+   Note: anyone who knows the file's name could open it in a browser,
+   so give it a name that is hard to guess.
+   ===================================================================== */
+
+$GROUP_SIZE    = 10;                         // how many people are in the group
+$ORGANIZER_PIN = "1234";                     // PIN for the organizer page
+$DATA_FILE     = __DIR__ . "/xmas_data.txt"; // where everything is saved
+
+date_default_timezone_set('Asia/Kolkata');  // times in the data file are Indian time
+
+/* ===================== SERVER PART ===================== */
+if (isset($_GET['api'])) {
+    header('Content-Type: application/json; charset=utf-8');
+    $in = json_decode(file_get_contents('php://input'), true);
+    if (!is_array($in)) $in = [];
+
+    $fp = @fopen($DATA_FILE, 'c+');
+    if (!$fp) { echo json_encode(['error' => 'The server cannot write the data file. Check the folder permissions.']); exit; }
+    flock($fp, LOCK_EX);
+    $data = json_decode(stream_get_contents($fp), true);
+    if (!is_array($data) || !isset($data['people'])) $data = ['drawn' => false, 'drawn_at' => '', 'people' => []];
+    $changed = false;
+
+    $finish = function ($result) use ($fp, &$data, &$changed) {
+        if ($changed) {
+            ftruncate($fp, 0); rewind($fp);
+            fwrite($fp, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+            fflush($fp);
+        }
+        flock($fp, LOCK_UN); fclose($fp);
+        echo json_encode($result, JSON_UNESCAPED_UNICODE); exit;
+    };
+    $error = function ($msg) use ($finish) { $finish(['error' => $msg]); };
+
+    $cleanMobile = function ($v) {
+        $d = preg_replace('/\D/', '', (string)$v);
+        if (strlen($d) === 12 && substr($d, 0, 2) === '91') $d = substr($d, 2);
+        $d = ltrim($d, '0');
+        return preg_match('/^[6-9]\d{9}$/', $d) ? $d : null;
+    };
+    $find = function ($mobile) use (&$data) {
+        foreach ($data['people'] as $i => $p) if ($p['mobile'] === $mobile) return $i;
+        return -1;
+    };
+    // Random draw: shuffle everyone into one loop, each person gives to the next.
+    $draw = function () use (&$data, &$changed) {
+        $n = count($data['people']);
+        if ($n < 2) return false;
+        $order = range(0, $n - 1);
+        for ($i = $n - 1; $i > 0; $i--) { $j = random_int(0, $i); [$order[$i], $order[$j]] = [$order[$j], $order[$i]]; }
+        for ($k = 0; $k < $n; $k++) {
+            $giver = $order[$k]; $receiver = $order[($k + 1) % $n];
+            $data['people'][$giver]['xmas_friend'] = $data['people'][$receiver]['name'];
+            $data['people'][$giver]['xmas_friend_mobile'] = $data['people'][$receiver]['mobile'];
+        }
+        $data['drawn'] = true; $data['drawn_at'] = date('Y-m-d H:i:s');
+        $changed = true;
+        return true;
+    };
+    $publicStatus = function () use (&$data, $GROUP_SIZE) {
+        return [
+            'groupSize' => $GROUP_SIZE,
+            'count'     => count($data['people']),
+            'drawn'     => (bool)$data['drawn'],
+            'people'    => array_map(fn($p) => ['name' => $p['name'], 'mobile' => '••••••' . substr($p['mobile'], -4)], $data['people'])
+        ];
+    };
+    $isOrganizer = fn() => isset($in['pin']) && (string)$in['pin'] === (string)$ORGANIZER_PIN;
+
+    switch ($_GET['api']) {
+        case 'status':
+            // If everyone is in but the draw didn't happen (e.g. group size was changed), draw now.
+            if (!$data['drawn'] && count($data['people']) >= $GROUP_SIZE) $draw();
+            $finish($publicStatus());
+
+        case 'register':
+            $name = trim(preg_replace('/\s+/u', ' ', (string)($in['name'] ?? '')));
+            $mobile = $cleanMobile($in['mobile'] ?? '');
+            $pass = (string)($in['passkey'] ?? '');
+            if (mb_strlen($name) < 2 || mb_strlen($name) > 40) $error('Please enter your name.');
+            if (!$mobile) $error('Please enter a valid 10-digit mobile number.');
+            if (!preg_match('/^\d{4}$/', $pass)) $error('The passkey must be exactly 4 digits.');
+            if ($data['drawn']) $error('Registration is closed: Xmas friends have already been drawn.');
+            if ($find($mobile) >= 0) $error('This mobile number is already registered. Each number can register only once.');
+            if (count($data['people']) >= $GROUP_SIZE) $error('The group is already full. Please contact the organizer.');
+            $data['people'][] = ['name' => $name, 'mobile' => $mobile, 'passkey' => $pass,
+                                 'registered_at' => date('Y-m-d H:i:s'), 'xmas_friend' => '', 'xmas_friend_mobile' => ''];
+            $changed = true;
+            $last = count($data['people']) >= $GROUP_SIZE;
+            if ($last) $draw();
+            $finish(['ok' => true, 'drawn' => $last]);
+
+        case 'reveal':
+            $mobile = $cleanMobile($in['mobile'] ?? '');
+            if (!$mobile) $error('Please enter a valid 10-digit mobile number.');
+            $i = $find($mobile);
+            if ($i < 0) $error("This mobile number isn't registered.");
+            if ((string)($in['passkey'] ?? '') !== $data['people'][$i]['passkey']) $error('That passkey is not right. Please try again.');
+            if (!$data['drawn'] || $data['people'][$i]['xmas_friend'] === '') $error("Xmas friends haven't been drawn yet. Please check back once everyone has registered.");
+            $finish(['name' => $data['people'][$i]['name'], 'friend' => $data['people'][$i]['xmas_friend']]);
+
+        case 'organizer':
+            if (!$isOrganizer()) $error('Wrong organizer PIN.');
+            $finish(['groupSize' => $GROUP_SIZE, 'drawn' => (bool)$data['drawn'], 'drawnAt' => $data['drawn_at'], 'people' => $data['people']]);
+
+        case 'draw_now':
+            if (!$isOrganizer()) $error('Wrong organizer PIN.');
+            if ($data['drawn']) $error('Xmas friends have already been drawn.');
+            if (!$draw()) $error('At least 2 people must register first.');
+            $finish(['ok' => true]);
+
+        case 'cancel_draw':
+            if (!$isOrganizer()) $error('Wrong organizer PIN.');
+            foreach ($data['people'] as &$p) { $p['xmas_friend'] = ''; $p['xmas_friend_mobile'] = ''; } unset($p);
+            $data['drawn'] = false; $data['drawn_at'] = ''; $changed = true;
+            $finish(['ok' => true]);
+
+        case 'remove':
+            if (!$isOrganizer()) $error('Wrong organizer PIN.');
+            if ($data['drawn']) $error('Cancel the draw first, then remove the person.');
+            $i = $find((string)($in['mobile'] ?? ''));
+            if ($i >= 0) { array_splice($data['people'], $i, 1); $changed = true; }
+            $finish(['ok' => true]);
+    }
+    $error('Unknown request.');
+}
+/* ===================== PAGE PART ===================== */
+?><!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Xmas Friend</title>
+<style>
+  :root{
+    --bg:#0f2a1f; --bg2:#173d2d; --card:#fffaf2; --ink:#2b1d14; --muted:#7a6a5c;
+    --red:#c8312f; --red-d:#9f2321; --gold:#e3b04b; --green:#2f7a4f; --line:#eadfce;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;min-height:100%}
+  body{
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+    background:radial-gradient(120% 80% at 50% 0%, var(--bg2), var(--bg) 70%);
+    color:var(--ink); min-height:100vh; overflow-x:hidden;
+    display:flex; flex-direction:column; align-items:center;
+    padding:24px 16px calc(24px + env(safe-area-inset-bottom));
+  }
+  #snow{position:fixed;inset:0;pointer-events:none;z-index:0}
+  header{position:relative;z-index:1;text-align:center;color:#fff;margin:8px 0 20px}
+  header .logo{font-size:44px;line-height:1}
+  header h1{font-family:Georgia,"Times New Roman",serif;font-weight:700;font-size:30px;margin:6px 0 2px}
+  header p{margin:0;color:#cfe3d6;font-size:14px}
+  main{position:relative;z-index:1;width:100%;max-width:440px}
+  .card{background:var(--card);border-radius:20px;padding:24px 22px;box-shadow:0 20px 50px rgba(0,0,0,.35);border-top:6px solid var(--red)}
+  h2{font-family:Georgia,serif;font-size:22px;margin:0 0 6px}
+  .sub{color:var(--muted);font-size:14px;margin:0 0 18px;line-height:1.45}
+  label{display:block;font-size:13px;font-weight:600;margin:0 0 6px;color:#4d3b2d}
+  .row{display:flex;gap:8px}
+  input{width:100%;font-size:17px;padding:13px 14px;border:1.5px solid var(--line);border-radius:12px;background:#fff;color:var(--ink);outline:none}
+  input:focus{border-color:var(--red)}
+  input.pin{letter-spacing:12px;text-align:center;font-size:24px;font-weight:700}
+  .prefix{flex:none;display:flex;align-items:center;padding:0 12px;border:1.5px solid var(--line);border-radius:12px;background:#f6efe3;font-size:17px;font-weight:600;white-space:nowrap}
+  .field{margin-bottom:16px}
+  .two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+  button{width:100%;font-size:16px;font-weight:700;padding:14px;border:0;border-radius:12px;cursor:pointer;background:var(--red);color:#fff}
+  button:hover{background:var(--red-d)}
+  button:disabled{background:#c9b9ab;cursor:not-allowed}
+  button + button{margin-top:10px}
+  button.ghost{background:transparent;color:var(--red);padding:10px;font-weight:600}
+  button.ghost:hover{background:#f6ece0}
+  .err{color:var(--red);font-size:13px;margin:0 0 12px;min-height:1px}
+  .progress{height:10px;background:#efe4d4;border-radius:99px;overflow:hidden;margin:10px 0 6px}
+  .progress > div{height:100%;background:linear-gradient(90deg,var(--green),var(--gold));transition:width .4s}
+  .stat{display:flex;justify-content:space-between;font-size:14px;color:var(--muted)}
+  .stat b{color:var(--ink)}
+  ul.people{list-style:none;padding:0;margin:14px 0 0;max-height:300px;overflow:auto}
+  ul.people li{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:10px 0;border-bottom:1px dashed var(--line);font-size:15px}
+  ul.people li:last-child{border-bottom:0}
+  ul.people small{color:var(--muted)}
+  .x{background:none;color:#b9a593;width:auto;padding:2px 8px;font-size:18px;margin:0}
+  .x:hover{background:none;color:var(--red)}
+  .center{text-align:center}
+  .big{font-size:48px;text-align:center;margin:4px 0 8px}
+  .topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:10px}
+  .topbar button{width:auto;padding:6px 10px;font-size:13px;margin:0}
+  table{width:100%;border-collapse:collapse;font-size:13px;margin-top:12px}
+  th,td{text-align:left;padding:8px 4px;border-bottom:1px dashed var(--line);vertical-align:top}
+  th{color:var(--muted);font-weight:600}
+  .gift-wrap{perspective:900px;margin:8px auto 6px;width:220px;height:220px;cursor:pointer}
+  .gift{position:relative;width:100%;height:100%;transform-style:preserve-3d;transition:transform .9s cubic-bezier(.2,.8,.2,1)}
+  .gift.open{transform:rotateY(180deg)}
+  .face{position:absolute;inset:0;backface-visibility:hidden;border-radius:18px;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:16px}
+  .front{background:var(--red)}
+  .front:before{content:"";position:absolute;left:50%;top:0;bottom:0;width:30px;margin-left:-15px;background:var(--gold)}
+  .front:after{content:"";position:absolute;top:50%;left:0;right:0;height:30px;margin-top:-15px;background:var(--gold)}
+  .front .tap{position:relative;z-index:1;background:#fff;color:var(--red);font-weight:800;padding:8px 14px;border-radius:99px;font-size:14px;box-shadow:0 4px 12px rgba(0,0,0,.2)}
+  .back{background:#fff;border:3px solid var(--gold);transform:rotateY(180deg)}
+  .back .lbl{font-size:13px;color:var(--muted);text-transform:uppercase;letter-spacing:1.5px;text-align:center}
+  .back .name{font-family:Georgia,serif;font-size:30px;font-weight:700;margin:8px 0;text-align:center;word-break:break-word;color:var(--red)}
+  .back .tree{font-size:30px}
+  .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(140px);background:#222;color:#fff;padding:12px 18px;border-radius:12px;font-size:15px;z-index:9;transition:transform .3s;max-width:90vw;text-align:center}
+  .toast.show{transform:translateX(-50%) translateY(0)}
+  .spinner{width:28px;height:28px;border:3px solid var(--line);border-top-color:var(--red);border-radius:50%;animation:spin .8s linear infinite;margin:20px auto}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  footer{position:relative;z-index:1;color:#9fbfac;font-size:12px;margin-top:20px;text-align:center}
+</style>
+</head>
+<body>
+<canvas id="snow"></canvas>
+<header>
+  <div class="logo">🎄</div>
+  <h1>Xmas Friend</h1>
+  <p>Secret gift exchange</p>
+</header>
+<main id="app"><div class="card"><div class="spinner"></div></div></main>
+<div class="toast" id="toast"></div>
+<footer>Merry Christmas! 🎁</footer>
+
+<script>
+const $app = document.getElementById("app");
+const ORGANIZER = new URLSearchParams(location.search).has("organizer");
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+let view = ORGANIZER ? "orgLogin" : "home", orgPin = "", busy = false;
+
+function toast(msg, ms = 3500){
+  const t = document.getElementById("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), ms);
+}
+async function api(action, body = {}){
+  let res;
+  try{
+    res = await fetch(location.pathname + "?api=" + action, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  }catch(_){ throw new Error("Can't reach the server. Check your internet connection."); }
+  let data;
+  try{ data = await res.json(); }catch(_){ throw new Error("The server didn't answer properly. Make sure this page is opened from a PHP web server."); }
+  if(data.error) throw new Error(data.error);
+  return data;
+}
+function setErr(msg){ const el = document.getElementById("err"); if(el) el.textContent = msg; }
+async function withBusy(id, label, fn){
+  if(busy) return; busy = true;
+  const b = document.getElementById(id), old = b && b.textContent;
+  if(b){ b.disabled = true; b.textContent = label; }
+  setErr("");
+  try{ await fn(); }catch(e){ setErr(e.message); }
+  busy = false;
+  const b2 = document.getElementById(id); if(b2 && b2 === b){ b2.disabled = false; b2.textContent = old; }
+}
+const go = v => { view = v; render(); };
+const val = id => document.getElementById(id).value;
+const pinInput = id => `<input id="${id}" class="pin" type="password" inputmode="numeric" pattern="[0-9]*" maxlength="4" autocomplete="off" placeholder="••••">`;
+const mobileInput = () => `<div class="row"><span class="prefix">🇮🇳 +91</span><input id="mob" type="tel" inputmode="numeric" maxlength="14" autocomplete="tel-national" placeholder="98765 43210"></div>`;
+function digitsOnly(){ document.querySelectorAll("input.pin").forEach(i => i.oninput = () => i.value = i.value.replace(/\D/g, "").slice(0, 4)); }
+function onEnter(btnId){ document.querySelectorAll("#app input").forEach(i => i.onkeydown = e => { if(e.key === "Enter") document.getElementById(btnId).click(); }); }
+
+async function screenHome(){
+  const s = await api("status");
+  if(view !== "home") return;
+  const open = !s.drawn && s.count < s.groupSize;
+  $app.innerHTML = `<div class="card">
+    ${s.drawn
+      ? `<div class="big">🎅</div><h2 class="center">Xmas friends are ready!</h2>
+         <p class="sub center">Enter your mobile number and passkey to see who you're buying a gift for.</p>
+         <button id="reveal">See my Xmas friend</button>`
+      : `<h2>${open ? "Join the gift exchange 🎁" : "Everyone's in!"}</h2>
+         <p class="sub">When all ${s.groupSize} people have registered, Xmas friends are drawn automatically. Come back then to see yours.</p>
+         <div class="progress"><div style="width:${Math.min(100, Math.round(s.count / s.groupSize * 100))}%"></div></div>
+         <div class="stat"><span>Registered</span><b>${s.count} / ${s.groupSize}</b></div>
+         <div style="margin-top:18px">${open ? `<button id="reg">Register</button>` : ""}</div>`}
+    <ul class="people">${s.people.map(p => `<li><span>${esc(p.name)}</span><small>${esc(p.mobile)}</small></li>`).join("")}</ul>
+  </div>`;
+  const r = document.getElementById("reg"); if(r) r.onclick = () => go("register");
+  const v = document.getElementById("reveal"); if(v) v.onclick = () => go("reveal");
+}
+
+function screenRegister(){
+  $app.innerHTML = `<div class="card">
+    <div class="topbar"><h2 style="margin:0">Register</h2><button class="ghost" id="back">← Back</button></div>
+    <p class="sub">Choose a 4-digit passkey and remember it. You'll need it to see your Xmas friend.</p>
+    <div class="field"><label for="nm">Your name</label><input id="nm" type="text" maxlength="40" autocomplete="name" placeholder="e.g. Priya"></div>
+    <div class="field"><label for="mob">Mobile number</label>${mobileInput()}</div>
+    <div class="two">
+      <div class="field"><label for="p1">4-digit passkey</label>${pinInput("p1")}</div>
+      <div class="field"><label for="p2">Repeat passkey</label>${pinInput("p2")}</div>
+    </div>
+    <p class="err" id="err"></p>
+    <button id="ok">Register</button>
+  </div>`;
+  digitsOnly(); onEnter("ok");
+  document.getElementById("nm").focus();
+  document.getElementById("back").onclick = () => go("home");
+  document.getElementById("ok").onclick = () => {
+    const name = val("nm").trim(), mobile = val("mob"), p1 = val("p1"), p2 = val("p2");
+    if(name.length < 2) return setErr("Please enter your name.");
+    if(!/^\d{4}$/.test(p1)) return setErr("The passkey must be exactly 4 digits.");
+    if(p1 !== p2) return setErr("The two passkeys don't match.");
+    withBusy("ok", "Registering…", async () => {
+      const r = await api("register", { name, mobile, passkey: p1 });
+      $app.innerHTML = `<div class="card center"><div class="big">🎉</div><h2>You're registered!</h2>
+        <p class="sub">${r.drawn ? "You were the last one, so Xmas friends have just been drawn! Tap below to see yours." : "Remember your 4-digit passkey. Once everyone has registered, come back to this page and tap <b>See my Xmas friend</b>."}</p>
+        <button id="home">${r.drawn ? "See my Xmas friend" : "Done"}</button></div>`;
+      view = "done";
+      document.getElementById("home").onclick = () => go(r.drawn ? "reveal" : "home");
+    });
+  };
+}
+
+function screenReveal(){
+  $app.innerHTML = `<div class="card">
+    <div class="topbar"><h2 style="margin:0">See my Xmas friend</h2><button class="ghost" id="back">← Back</button></div>
+    <p class="sub">Enter the mobile number you registered with and your passkey.</p>
+    <div class="field"><label for="mob">Mobile number</label>${mobileInput()}</div>
+    <div class="field"><label for="p1">Passkey</label>${pinInput("p1")}</div>
+    <p class="err" id="err"></p>
+    <button id="ok">Open</button>
+  </div>`;
+  digitsOnly(); onEnter("ok");
+  document.getElementById("back").onclick = () => go("home");
+  document.getElementById("ok").onclick = () => withBusy("ok", "Opening…", async () => {
+    const r = await api("reveal", { mobile: val("mob"), passkey: val("p1") });
+    view = "gift";
+    $app.innerHTML = `<div class="card">
+      <p class="sub center" style="margin-bottom:6px">Hi <b>${esc(r.name)}</b> 👋 Tap the gift to reveal.</p>
+      <div class="gift-wrap" id="gw"><div class="gift" id="gift">
+        <div class="face front"><div class="tap">Tap to open</div></div>
+        <div class="face back"><div class="tree">🎄</div><div class="lbl">You are buying a gift for</div><div class="name">${esc(r.friend)}</div></div>
+      </div></div>
+      <p class="sub center" style="margin-top:12px">Keep it a secret! 🤫</p>
+      <button id="close">Close</button>
+    </div>`;
+    document.getElementById("gw").onclick = () => document.getElementById("gift").classList.toggle("open");
+    document.getElementById("close").onclick = () => go("home");
+  });
+}
+
+function screenOrgLogin(){
+  $app.innerHTML = `<div class="card">
+    <h2>Organizer</h2>
+    <p class="sub">Enter the organizer PIN (set at the top of index.php).</p>
+    <div class="field">${pinInput("p1")}</div>
+    <p class="err" id="err"></p>
+    <button id="ok">Open</button>
+  </div>`;
+  digitsOnly(); onEnter("ok");
+  document.getElementById("ok").onclick = () => withBusy("ok", "Checking…", async () => {
+    await api("organizer", { pin: val("p1") });
+    orgPin = val("p1"); go("org");
+  });
+}
+
+async function screenOrg(){
+  const d = await api("organizer", { pin: orgPin });
+  if(view !== "org") return;
+  const count = d.people.length;
+  $app.innerHTML = `<div class="card" style="border-top-color:var(--gold)">
+    <h2>Organizer</h2>
+    <p class="sub">${count} of ${d.groupSize} registered. ${d.drawn ? `Xmas friends were drawn on ${esc(d.drawnAt)}.` : "The draw happens automatically when the group is full."}</p>
+    <p class="err" id="err"></p>
+    ${d.drawn ? `<button id="cancel" class="ghost">Cancel the draw (clears everyone's Xmas friend)</button>`
+              : `<button id="drawNow" ${count >= 2 ? "" : "disabled"}>Draw now with ${count} people</button>`}
+    <table>
+      <tr><th>Name</th><th>Mobile</th><th>Passkey</th>${d.drawn ? "<th>Xmas friend</th>" : "<th></th>"}</tr>
+      ${d.people.map(p => `<tr><td>${esc(p.name)}</td><td>${esc(p.mobile)}</td><td>${esc(p.passkey)}</td>
+        ${d.drawn ? `<td>${esc(p.xmas_friend)}</td>` : `<td><button class="x" data-rm="${esc(p.mobile)}" aria-label="Remove ${esc(p.name)}">×</button></td>`}</tr>`).join("")
+        || `<tr><td colspan="4"><small>No one yet</small></td></tr>`}
+    </table>
+    <button class="ghost" id="refresh" style="margin-top:14px">Refresh</button>
+  </div>`;
+  document.getElementById("refresh").onclick = () => render();
+  const dn = document.getElementById("drawNow");
+  if(dn) dn.onclick = () => {
+    if(count < d.groupSize && !confirm(`Only ${count} of ${d.groupSize} have registered. Draw now anyway? Nobody else can register after this.`)) return;
+    withBusy("drawNow", "Drawing…", async () => { await api("draw_now", { pin: orgPin }); toast("🎅 Xmas friends have been drawn!"); render(); });
+  };
+  const c = document.getElementById("cancel");
+  if(c) c.onclick = () => {
+    if(!confirm("Cancel the draw? Everyone's Xmas friend will be cleared.")) return;
+    withBusy("cancel", "…", async () => { await api("cancel_draw", { pin: orgPin }); toast("Draw cancelled"); render(); });
+  };
+  document.querySelectorAll("[data-rm]").forEach(b => b.onclick = () => {
+    if(!confirm("Remove this person? They can register again afterwards.")) return;
+    withBusy(null, "", async () => { await api("remove", { pin: orgPin, mobile: b.dataset.rm }); render(); });
+  });
+}
+
+async function render(){
+  try{
+    if(view === "home") return await screenHome();
+    if(view === "register") return screenRegister();
+    if(view === "reveal") return screenReveal();
+    if(view === "orgLogin") return screenOrgLogin();
+    if(view === "org") return await screenOrg();
+  }catch(e){
+    $app.innerHTML = `<div class="card"><h2>Couldn't load</h2><p class="sub">${esc(e.message)}</p><button id="retry">Try again</button></div>`;
+    document.getElementById("retry").onclick = render;
+  }
+}
+render();
+setInterval(() => { if(view === "home" && !busy) render(); }, 15000);   // keep the count up to date
+
+/* snow */
+(() => {
+  const c = document.getElementById("snow"), x = c.getContext("2d"); let W, H, flakes;
+  const size = () => { W = c.width = innerWidth; H = c.height = innerHeight;
+    flakes = Array.from({ length: Math.min(120, Math.floor(W / 8)) }, () => ({ x: Math.random() * W, y: Math.random() * H, r: Math.random() * 2.5 + .8, s: Math.random() * .6 + .3, d: Math.random() * 6 })); };
+  size(); addEventListener("resize", size);
+  if(matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  (function tick(){ x.clearRect(0, 0, W, H); x.fillStyle = "rgba(255,255,255,.8)";
+    for(const f of flakes){ f.y += f.s; f.d += .01; f.x += Math.sin(f.d) * .3; if(f.y > H){ f.y = -5; f.x = Math.random() * W; }
+      x.beginPath(); x.arc(f.x, f.y, f.r, 0, 6.283); x.fill(); }
+    requestAnimationFrame(tick); })();
+})();
+</script>
+</body>
+</html>
